@@ -1,0 +1,89 @@
+name: REAL DRIVE MOBILE APK
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a permanently signed GitHub Release from the default branch'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  test-apk:
+    if: ${{ !inputs.publish }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK packages
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Build and verify test APK
+        run: bash build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: REAL-DRIVE-MOBILE-test
+          path: |
+            build/REAL-DRIVE-MOBILE.apk
+            build/REAL-DRIVE-MOBILE.apk.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    environment: release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK packages
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Require permanent signing key, build and verify
+        env:
+          RDM_KEYSTORE_BASE64: ${{ secrets.RDM_KEYSTORE_BASE64 }}
+          RDM_KEY_ALIAS: ${{ secrets.RDM_KEY_ALIAS }}
+          RDM_STORE_PASS: ${{ secrets.RDM_STORE_PASS }}
+          RDM_KEY_PASS: ${{ secrets.RDM_KEY_PASS }}
+        run: |
+          set -euo pipefail
+          : "${RDM_KEYSTORE_BASE64:?Missing permanent key in release secrets}"
+          umask 077
+          export RDM_KEYSTORE="$RUNNER_TEMP/real-drive-signing.p12"
+          trap 'rm -f -- "$RDM_KEYSTORE"' EXIT
+          printf '%s' "$RDM_KEYSTORE_BASE64" | base64 --decode > "$RDM_KEYSTORE"
+          unset RDM_KEYSTORE_BASE64
+          bash build.sh
+      - name: Publish APK and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("app/src/main/AndroidManifest.xml").getroot().attrib["{http://schemas.android.com/apk/res/android}versionName"])')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)*$ ]]
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" --silent 2>/dev/null; then
+            echo "Tag v$version already exists. Increment versionName and versionCode." >&2
+            exit 1
+          fi
+          gh release create "v$version" --target "$GITHUB_SHA" \
+            --title "REAL DRIVE MOBILE $version" --generate-notes \
+            build/REAL-DRIVE-MOBILE.apk build/REAL-DRIVE-MOBILE.apk.sha256
